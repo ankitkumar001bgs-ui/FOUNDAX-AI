@@ -2,10 +2,12 @@
 import math
 from pathlib import Path
 
-import joblib
+import io
 import numpy as np
 import pandas as pd
 import streamlit as st
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
 
 from sklearn.metrics import (
     mean_absolute_error,
@@ -41,73 +43,60 @@ st.divider()
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
 
-MODEL_PATH = (
-    PROJECT_DIR
-    / "machine_learning"
-    / "isolated_footing_model_v2.pkl"
-)
+DATASET_PATH = PROJECT_DIR / "dataset" / "isolated_footing_dataset.csv"
+FEATURES = ["column_load_kN", "sbc_kN_m2"]
+TARGET = "footing_length_m"
+required_columns = FEATURES + [TARGET]
+SEED = 42
+MODEL_REVISION = "foundax-rf-square-v3"
 
-DATASET_PATH = (
-    PROJECT_DIR
-    / "dataset"
-    / "isolated_footing_dataset.csv"
-)
-
-if not MODEL_PATH.exists():
-    st.error(
-        "Trained model file not found: "
-        f"{MODEL_PATH}"
+# Train in the installed scikit-learn environment; no cross-version pickle load.
+# Dataset bytes are part of the cache key, so changed data retrains the model.
+@st.cache_resource(show_spinner="Training Random Forest from the existing CSV...")
+def train_ml_model(csv_bytes, revision):
+    raw = pd.read_csv(io.BytesIO(csv_bytes))
+    missing = [c for c in required_columns if c not in raw.columns]
+    if missing:
+        raise ValueError("Dataset missing: " + ", ".join(missing))
+    cleaned = raw[required_columns].apply(pd.to_numeric, errors="coerce")
+    cleaned = cleaned.replace([np.inf, -np.inf], np.nan).dropna()
+    cleaned = cleaned[(cleaned > 0).all(axis=1)]
+    # Group any duplicate input pairs before splitting to avoid train/test overlap.
+    # Reject conflicting targets rather than silently select one.
+    conflicts = cleaned.groupby(FEATURES)[TARGET].nunique().gt(1)
+    if conflicts.any():
+        raise ValueError("Identical input pairs have conflicting target values.")
+    df = cleaned.drop_duplicates(subset=FEATURES).reset_index(drop=True)
+    if len(df) < 50:
+        raise ValueError("At least 50 distinct valid rows are required.")
+    X_train, X_test, y_train, y_test = train_test_split(
+        df[FEATURES], df[TARGET], test_size=0.2, random_state=SEED
     )
-    st.stop()
-
-if not DATASET_PATH.exists():
-    st.error(
-        "Dataset file not found: "
-        f"{DATASET_PATH}"
+    rf = RandomForestRegressor(
+        n_estimators=100, min_samples_leaf=2, max_depth=20,
+        random_state=SEED, n_jobs=2,
     )
+    rf.fit(X_train, y_train)
+    return rf, df, X_train, X_test, y_test, len(raw), len(raw) - len(df)
+
+if not DATASET_PATH.is_file():
+    st.error("Dataset file not found: dataset/isolated_footing_dataset.csv")
     st.stop()
-
-# ------------------------------------------
-# 2. LOAD MODEL AND DATASET
-# ------------------------------------------
-
-@st.cache_resource
-def load_ml_model(path):
-    return joblib.load(path)
-
-
-@st.cache_data
-def load_dataset(path):
-    return pd.read_csv(path)
-
 
 try:
-    model = load_ml_model(str(MODEL_PATH))
-    df = load_dataset(str(DATASET_PATH))
-except Exception as error:
-    st.error(f"Unable to load ML files: {error}")
-    st.stop()
-
-FEATURES = [
-    "column_load_kN",
-    "sbc_kN_m2"
-]
-
-TARGET = "footing_length_m"
-
-required_columns = FEATURES + [TARGET]
-
-missing_columns = [
-    col for col in required_columns
-    if col not in df.columns
-]
-
-if missing_columns:
-    st.error(
-        "Dataset is missing required columns: "
-        + ", ".join(missing_columns)
+    csv_bytes = DATASET_PATH.read_bytes()
+    model, df, X_train, X_test, y_test, raw_count, removed_count = train_ml_model(
+        csv_bytes, MODEL_REVISION
     )
+except Exception as error:
+    st.error(f"Unable to train ML model from CSV: {error}")
     st.stop()
+
+st.caption(
+    f"Random Forest trained in the current runtime | "
+    f"Training: {len(X_train):,} | Held-out test: {len(X_test):,} | "
+    f"Excluded invalid or duplicate rows: {removed_count:,}"
+)
 
 # ------------------------------------------
 # 3. MODEL INTRODUCTION
@@ -129,7 +118,7 @@ st.write(
     and the final regression prediction is obtained
     by averaging the individual tree predictions.
 
-    The current FOOTOPT AI model predicts a preliminary
+    The current FOUNDAX AI model predicts a preliminary
     square footing side length using two inputs:
     column service load and allowable soil bearing pressure.
     """
@@ -448,20 +437,17 @@ st.write(
     "by the model."
 )
 
-st.subheader("4.2 Evaluation on Available Dataset")
+st.subheader("4.2 Held-out Test Evaluation")
 
-st.warning(
-    "The metrics below are calculated on the "
-    "currently available dataset. Because the "
-    "original training split is not stored here, "
-    "these are NOT confirmed held-out test metrics. "
-    "They may be optimistic if training records "
-    "are included."
+st.info(
+    "The following scores use only the 20% held-out test split, "
+    "which was not used for training or tuning. They measure "
+    "agreement with synthetic square-footing sizing targets, "
+    "not accuracy of real-world structural designs."
 )
-
 try:
-    X = df[FEATURES]
-    y = df[TARGET]
+    X = X_test
+    y = y_test
 
     predictions = model.predict(X)
 
@@ -480,22 +466,22 @@ try:
     m1, m2, m3 = st.columns(3)
 
     m1.metric(
-        "Dataset MAE",
+        "Test MAE",
         f"{mae:.4f} m"
     )
 
     m2.metric(
-        "Dataset RMSE",
+        "Test RMSE",
         f"{rmse:.4f} m"
     )
 
     m3.metric(
-        "Dataset R²",
+        "Test R²",
         f"{r2:.4f}"
     )
 
     evaluation_df = pd.DataFrame({
-        "Actual Target (m)": y,
+        "Actual Target (m)": y.to_numpy(),
         "Predicted (m)": predictions,
         "Absolute Error (m)": np.abs(
             y.to_numpy() - predictions
@@ -521,8 +507,7 @@ try:
     )
 
     st.caption(
-        "The chart shows the first 100 dataset records. "
-        "It is not an independent test-set evaluation."
+        "The chart shows the first 100 held-out synthetic test records."
     )
 
 except Exception as error:
@@ -558,7 +543,7 @@ st.header("6. Limitations and Future Improvements")
 
 st.markdown(
     """
-    - Record and evaluate a reproducible held-out test set.
+    - Add cross-validation beyond the fixed held-out test set.
     - Compare Random Forest with other regression models.
     - Introduce independently validated engineering cases.
     - Expand input features where technically justified.
@@ -573,6 +558,4 @@ st.caption(
     "FOUNDAX AI | Machine Learning Research Module"
 )
 
-from download_model import ensure_model
 
-ensure_model()
