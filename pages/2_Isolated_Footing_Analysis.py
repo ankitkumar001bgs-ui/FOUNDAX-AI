@@ -453,6 +453,7 @@ with st.form("isolated_footing_analysis_form"):
         st.caption('Total footing width in Y direction.')
         D=st.number_input("Overall thickness D (mm)",100.0,value=500.0,help='Total concrete thickness from top to bottom.')
         st.caption('Total concrete thickness from top to bottom.')
+        density=st.number_input("Concrete unit weight (kN/m³)",1.0,value=25.0,help="Weight of one cubic metre of concrete.")
         st.caption('Weight of one cubic metre of concrete.')
         extra=st.number_input("Uniform additional permanent pressure (kN/m²)",0.0,value=0.0,help='Additional uniform permanent load per square metre, excluding footing concrete.')
         st.caption('Additional uniform permanent load per square metre, excluding footing concrete.')
